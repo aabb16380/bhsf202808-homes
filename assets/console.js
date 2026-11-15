@@ -621,10 +621,128 @@
     b.insertBefore(box, b.firstChild);
   }
   /* ---------- 上线记录 ---------- */
+  // IP 属地：服务器的 /ai/geo（离线 ip2region 库，访客 IP 不出服务器）。
+  // 拿不到就只显示 IP，不影响列表。
+  var GEO_API = (window.B8_CONFIG && (window.B8_CONFIG.engineApi ||
+    (window.B8_CONFIG.ai && window.B8_CONFIG.ai.api))) || '';
+  var geoCache = {};
+
+  function primeGeo(list) {
+    if (!GEO_API) return Promise.resolve();
+    var want = [];
+    (list || []).forEach(function (v) {
+      var ip = String((v && v.ip) || '');
+      if (ip && geoCache[ip] === undefined && want.indexOf(ip) < 0 && want.length < 300) want.push(ip);
+    });
+    if (!want.length) return Promise.resolve();
+
+    var batches = [];
+    for (var i = 0; i < want.length; i += 200) batches.push(want.slice(i, i + 200));
+
+    return batches.reduce(function (chain, batch) {
+      return chain.then(function () {
+        return fetch(GEO_API + '/ai/geo?ips=' + encodeURIComponent(batch.join(',')), {
+          headers: { 'x-b8-token': tok() },
+          cache: 'no-store'
+        }).then(function (r) {
+          return r.ok ? r.json() : null;
+        }).then(function (j) {
+          var regions = (j && j.regions) || {};
+          Object.keys(regions).forEach(function (ip) { geoCache[ip] = regions[ip] || ''; });
+        }).catch(function () {});
+      });
+    }, Promise.resolve()).then(function () {}).catch(function () {});
+  }
+
+  function geoOf(ip) {
+    return (ip && geoCache[ip]) ? geoCache[ip] : '';
+  }
+
+  /* ---------- 地域闸：一键只允许国内 / 只允许北京 ---------- */
+  // 真正拦人的是 nginx（静态页也拦）；这里只写开关，root 的 timer 10 秒内落地。
+  var gate = null;          // { mode, label, key } 或 { error:true }
+  var gateBusy = false;
+
+  function loadGate() {
+    if (!GEO_API) return Promise.resolve();
+    return fetch(GEO_API + '/ai/gate', {
+      headers: { 'x-b8-token': tok() },
+      cache: 'no-store'
+    }).then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    }).then(function (j) {
+      gate = j || null;
+    }).catch(function () {
+      gate = { error: true };
+    });
+  }
+
+  function setGate(mode, rotate) {
+    if (gateBusy || !GEO_API) return;
+    gateBusy = true;
+    paintVisits();
+    fetch(GEO_API + '/ai/gate', {
+      method: 'POST',
+      headers: { 'x-b8-token': tok(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: mode, rotate: !!rotate })
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        if (!r.ok) throw new Error((j && j.detail) || ('HTTP ' + r.status));
+        gate = j;
+      });
+    }).catch(function (e) {
+      gate = gate || {};
+      gate.error = true;
+      gate.errorText = (e && e.message) || '切换失败';
+    }).then(function () {
+      gateBusy = false;
+      paintVisits();
+    });
+  }
+
+  function gateCard() {
+    if (!GEO_API) return '';
+    if (!gate) return '<div class="console-card"><p class="form-note">正在读取地域闸状态…</p></div>';
+
+    if (gate.error) {
+      return '<div class="console-card">' +
+        '<p class="form-note">地域闸状态读不到：' + esc(gate.errorText || '服务器没回话') +
+        '（不影响上面的记录）</p></div>';
+    }
+
+    var modes = [
+      { key: 'off', name: '谁都能进' },
+      { key: 'cn', name: '只允许国内' },
+      { key: 'bj', name: '只允许北京' }
+    ];
+    var btns = modes.map(function (m) {
+      var on = gate.mode === m.key;
+      return '<button class="chip' + (on ? ' on' : '') + '" type="button" data-gate-mode="' + m.key +
+        '" aria-pressed="' + (on ? 'true' : 'false') + '"' + (gateBusy ? ' disabled' : '') + '>' +
+        esc(m.name) + '</button>';
+    }).join('');
+
+    return '<div class="console-card">' +
+      '<div class="console-title">地域闸 <span class="console-dim">当前：' + esc(gate.label || gate.mode) + '</span></div>' +
+      '<div class="chip-row" style="margin-top:8px">' + btns +
+        '<button class="btn ghost sm" type="button" data-gate-rotate="1"' + (gateBusy ? ' disabled' : '') +
+        '>换通行码</button></div>' +
+      '<p class="form-note" style="margin-top:8px">' +
+        '开了以后，<b>整站（含行情接口和静态页）</b>只放行名单里的 IP：' +
+        '「国内」= 中国 IP 段，「北京」= 北京 IP 段。切换后 <b>最多 10 秒</b>生效。' +
+        '本机 127.0.0.1 永远放行（监控脚本用）。' +
+      '</p>' +
+      '<p class="form-note">通行码：<code>' + esc(gate.key || '—') + '</code>' +
+        '（人在国外时打开 <code>' + 'https://bhsf202808.fun/b8gate?k=' + esc(gate.key || '') +
+        '</code> 就会给自己发一个 30 天有效期的通行 cookie）</p>' +
+      '</div>';
+  }
+
   function loadVisits() {
     B8.sb.rpc('b8_super_visits', { p_token: tok(), p_limit: 10000 }).then(function (rows) {
       visits = rows || [];
-      paintVisits();
+      Promise.all([primeGeo(visits), loadGate()]).then(paintVisits, paintVisits);
     }, fail);
   }
 
@@ -651,7 +769,9 @@
     var b = body();
     if (!b) return;
     if (!visits.length) {
-      b.innerHTML = '<p class="form-note">还没有上线记录。等大家打开一次站点就会有了。</p>';
+      b.innerHTML = gateCard() +
+        '<p class="form-note">还没有上线记录。等大家打开一次站点就会有了。</p>';
+      bindGate(b);
       return;
     }
 
@@ -699,8 +819,9 @@
     groups.sort(function (a, b) { return b.end - a.end; });
 
     var anonCount = items.filter(function (v) { return v.anon; }).length;
-    var html = '<p class="form-note">同一人 / 同一 IP 30 分钟内连续记录合并成一组；点开可看每次。' +
-      '共 ' + items.length + ' 条记录（未登录 ' + anonCount + ' 条，按 IP 记录）。</p>' +
+    var html = gateCard() + '<p class="form-note">同一人 / 同一 IP 30 分钟内连续记录合并成一组；点开可看每次。' +
+      '共 ' + items.length + ' 条记录（未登录 ' + anonCount + ' 条，按 IP 记录；' +
+      '后面的属地由服务器离线库解析，查不到就只显示 IP）。</p>' +
       '<div class="console-list">';
 
     groups.forEach(function (g) {
@@ -721,6 +842,7 @@
           '<span class="visit-who">' + esc(g.name) +
             ' <span class="console-dim">' +
               esc(g.anon ? ('IP ' + (g.ip || '未知')) : g.member_no) +
+              (geoOf(g.ip) ? ' · ' + esc(geoOf(g.ip)) : '') +
             '</span></span>' +
           '<span class="visit-when">' + esc(range) + ' · ' + g.items.length + ' 次</span>' +
         '</summary>' +
@@ -742,6 +864,38 @@
 
     html += '</div>';
     b.innerHTML = html;
+    bindGate(b);
+  }
+
+  function bindGate(b) {
+    B8.qsa('[data-gate-mode]', b).forEach(function (btn) {
+      B8.on(btn, 'click', function () {
+        var mode = btn.getAttribute('data-gate-mode');
+        if (!mode || (gate && gate.mode === mode)) return;
+        if (mode !== 'off') {
+          B8.confirm('开启「' + ({ cn: '只允许国内 IP', bj: '只允许北京 IP' }[mode] || mode) +
+            '」？\n开起来以后，名单外的 IP 打开整站都会被拦（连 API 一起），最多 10 秒生效。\n' +
+            '本机 127.0.0.1 永远放行；你在国外的话用下面的通行码。', {
+              title: '开地域闸', okText: '开启', danger: true
+            }).then(function (ok) {
+            if (ok) setGate(mode, false);
+          });
+          return;
+        }
+        setGate(mode, false);
+      });
+    });
+
+    var rot = B8.qsa('[data-gate-rotate]', b)[0];
+    if (rot) {
+      B8.on(rot, 'click', function () {
+        B8.confirm('换一个通行码？旧的立刻失效，已经发出去的 cookie 也会失效。', {
+          title: '换通行码', okText: '换掉'
+        }).then(function (ok) {
+          if (ok) setGate((gate && gate.mode) || 'off', true);
+        });
+      });
+    }
   }
   /* ---------- 封号 ---------- */
   var BAN_SCOPES = [
@@ -752,6 +906,7 @@
     { key: 'group_chat', name: '禁止群聊发言' },
     { key: 'room_chat', name: '禁止房间聊天' },
     { key: 'lesson', name: '禁止信息课发言' },
+    { key: 'ai', name: '禁止使用 AI' },
     { key: 'play', name: '禁止开房 / 对局' },
     { key: 'chat', name: '禁止所有聊天' },
     { key: 'all', name: '全站封禁' }

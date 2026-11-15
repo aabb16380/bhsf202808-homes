@@ -194,16 +194,10 @@
     try { sessionStorage.setItem(seenKey, '1'); } catch (e) {}
 
     return B8.sb
-      .rpc('b8_bump_views', {
-        p_slug: post.slug,
-        p_title: post.title || post.slug,
-        p_cat: post.cat || 'news',
-        p_date: post.date || null,
-        p_excerpt: post.excerpt || '',
-        p_byline: post.byline || '',
-        p_body: post.body || ''
-      })
-      .then(function (n) { return Number(n); })
+      // v4.1：只传 slug。b8_bump_views 现在只加浏览数，不再拿 title/body 去 upsert
+      // （以前那样等于匿名能发文章）；多传的参数还会被忽略，但没必要继续把正文发上去。
+      .rpc('b8_bump_views', { p_slug: post.slug })
+      .then(function (n) { return Number(n) || post.views; })
       .catch(function () { return post.views; });
   };
 

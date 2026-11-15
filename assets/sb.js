@@ -263,7 +263,11 @@
   /** Storage 上传，返回 public URL（公开图片仍走直连地址，和 v2.171 一致） */
   sb.upload = function (bucket, path, file) {
     var tail = '/storage/v1/object/' + bucket + '/' + path.split('/').map(encodeURIComponent).join('/');
-    return request('POST', tail, undefined, {
+    // v4.0.5：这里以前写的是 undefined，xhrRequest 见到 undefined 就不放 body，
+    // 于是每张图都变成「空 body 的 POST」——要么 400，要么存成 0 字节对象。
+    // 必须把 file 本体传下去（xhrRequest 里 body instanceof Blob 那条分支）。
+    if (!file) return Promise.reject(new Error('没有选中文件'));
+    return request('POST', tail, file, {
       'x-upsert': 'false',
       'Content-Type': file.type || 'application/octet-stream'
     }, 60000).then(function () {
